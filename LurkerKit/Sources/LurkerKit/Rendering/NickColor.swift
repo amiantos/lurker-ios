@@ -38,7 +38,7 @@ public enum IRCPalette {
     /// broke the pairs.
     public static let mircLight: [String] = [
         "#ffffff", "#000000", "#3163c0", "#269d69", "#e14775", "#b52d55", "#7058be", "#e16032",
-        "#cc7a0a", "#688f2d", "#1c8ca8", "#409ba9", "#4268c5", "#c12d5b", "#7f7f7f", "#d2d2d2",
+        "#cc7a0a", "#688f2d", "#1c8ca8", "#3e96a4", "#4268c5", "#c12d5b", "#7f7f7f", "#d2d2d2",
     ]
 
     /// Per-nick colors (19), indexed by the weechat djb2 hash. All fixed hex. These are the
@@ -67,7 +67,7 @@ public enum IRCPalette {
     public static let nickLight: [String] = [
         "#e14775", "#e16032", "#cc7a0a", "#269d69", "#1c8ca8", "#7058be", "#b52d55",
         "#9a5f30", "#a68500", "#688f2d", "#3d8f9b", "#7061b1", "#c12d5b", "#b66621",
-        "#759247", "#409ba9", "#7767bd", "#4268c5", "#3163c0",
+        "#759247", "#3e96a4", "#7767bd", "#4268c5", "#3163c0",
     ]
 }
 
