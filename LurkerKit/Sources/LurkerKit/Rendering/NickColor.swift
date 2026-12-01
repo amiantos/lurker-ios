@@ -60,6 +60,8 @@ public enum IRCPalette {
     /// lightness compressed toward a legible band (`L → 0.575 + (L−mean)·0.55`) rather than
     /// pinned — pinning would collapse the three purples and two blues, which differ mostly in
     /// lightness, into near-duplicates. Chroma held.
+    /// One exception: `#409ba9` came out at 2.98:1 on the light
+    /// canvas and was taken down by hand to `#3e96a4` (3.16:1), same hue.
     ///
     /// Every entry clears WCAG's 3:1 large-text bar on the light canvas, which is the right bar
     /// since nicks always render bold. Yellows unavoidably read as gold: a pure yellow can't be
