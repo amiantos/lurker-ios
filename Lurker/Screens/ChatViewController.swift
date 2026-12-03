@@ -275,7 +275,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             guard let self else { return }
             // Not while a reply holds the reader's place (lurker#1248): the address it put in
             // the draft can wrap the field, and `updateInsets` keeps the place across that.
-            let wasNearBottom = isNearBottom && replyKeepsPlace == nil
+            let wasNearBottom = followsTail && replyKeepsPlace == nil
             view.layoutIfNeeded()
             if wasNearBottom { scrollToBottom() }
         }
@@ -1030,7 +1030,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         if let reply = pendingReply, state.redactions[reply.messageId] != nil { pendingReply = nil }
 
         let oldLastId = messages.last(where: { $0.id != 0 })?.id
-        let wasNearBottom = isNearBottom
+        let wasNearBottom = followsTail
         let oldContentHeight = tableView.contentSize.height
         // Remember the line at the top of the viewport and exactly where it sits, *before*
         // the rows change under us. If this turns out to be a history prepend, we put that
@@ -1271,6 +1271,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private func converge(_ jump: ConversationScroll.Jump) {
         guard scroll.isCurrent(jump), let current else { return } // superseded / torn down
         guard let index = scroll.jumpTargetRow(current) else { return finishConverge(jump, interrupted: false) }
+        rideStartedAt = nil
         tableView.scrollToRow(at: tableIndex(for: index), at: .middle, animated: false)
         convergePass += 1
         trace("converge pass \(convergePass) row=\(index) offset=\(Int(tableView.contentOffset.y))")
@@ -1707,6 +1708,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             return false
         }
         let before = tableView.contentOffset.y
+        rideStartedAt = nil
         tableView.contentOffset.y = tableView.rectForRow(at: tableIndex(for: index)).maxY - offset
         clampToContent()
         trace("restore: row=\(index) moved=\(Int(tableView.contentOffset.y - before))")
@@ -1734,6 +1736,29 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// Within ~80pt of the bottom — treated as "following the conversation".
     private var isNearBottom: Bool { distanceFromBottom < 80 }
 
+    /// When `jumpToLatest`'s animated ride set off, until it settles or something else places
+    /// the list (lurker-ios#270).
+    ///
+    /// ⚠⚠ Mid-ride the list is far from the tail by distance, and anything that keeps the
+    /// reader's line would take it for a reader up in history: `apply` on the next frame (the
+    /// read-state the jump itself earns is one), a preview landing on a row the ride just showed.
+    /// Putting their line back is a direct write to `contentOffset`, which stops the animation
+    /// where it stands, and `scrollViewDidEndScrollingAnimation` is never told. The pill's tap
+    /// then stopped short of the tail and it took a second one.
+    ///
+    /// A time rather than a flag, so a ride UIKit dropped without a word can't leave the screen
+    /// believing in it: the animation is done well inside `rideLimit`.
+    private var rideStartedAt: CFTimeInterval?
+    private static let rideLimit: CFTimeInterval = 1
+
+    private var ridingToLatest: Bool {
+        rideStartedAt.map { CACurrentMediaTime() - $0 < Self.rideLimit } ?? false
+    }
+
+    /// At the tail, or on the way there by the pill's ride: what a change that can move rows
+    /// asks before choosing between following the tail and holding the reader's line.
+    private var followsTail: Bool { isNearBottom || ridingToLatest }
+
     // MARK: - UITableViewDelegate (pagination + the jump pill)
 
     /// The reader has taken hold of the list. The machine decides what that releases
@@ -1743,6 +1768,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// fetch: those are the reader's own request, and a pending jump is the only way its state
     /// clears.
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // The reader's finger outranks the ride.
+        rideStartedAt = nil
         if scroll.onUserDrag(), let jump = converging {
             finishConverge(jump, interrupted: true)
         }
@@ -1768,6 +1795,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// so this only pins it against an inset that moved during the ride. Unconditional, because
     /// that jump is the only animated scroll this screen makes.
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        trace("ride: settled riding=\(ridingToLatest)")
         scrollToBottom()
     }
 
@@ -1910,6 +1938,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
             }
         case .scrollDown:
             guard !rows.isEmpty else { return }
+            // Already there: an animated set to the same offset animates nothing and reports
+            // nothing, so there is no ride to wait out.
+            guard distanceFromBottom > 0.5 else { return scrollToBottom() }
+            rideStartedAt = CACurrentMediaTime()
+            trace("ride: start distance=\(Int(distanceFromBottom))")
             tableView.setContentOffset(CGPoint(x: 0, y: -tableView.adjustedContentInset.top), animated: true)
         }
         applyLayout()
@@ -2023,6 +2056,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// row heights turn out to be. (The top-anchored table had to scroll twice against
     /// estimated heights and still opened a scroll above the newest message.)
     private func scrollToBottom() {
+        // Where a ride was going, so it's over: a non-animated set stops the animation too.
+        rideStartedAt = nil
         tableView.setContentOffset(CGPoint(x: 0, y: -tableView.adjustedContentInset.top), animated: false)
     }
 
@@ -3230,6 +3265,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 // under the bar, it's brought back; one the reader had already scrolled past is
                 // left there, so a later keyboard change (the emoji keyboard, the predictive
                 // bar) never yanks them back to it.
+                rideStartedAt = nil
                 tableView.contentOffset.y = distance - tableView.adjustedContentInset.top
                 clampToContent()
                 if heldOnScreen { reveal(held) }
@@ -4013,7 +4049,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// they're reading down the screen by exactly that much — the lurch #42 removed from
     /// `apply`, so the same anchors answer it.
     private func holdingLine(_ what: @autoclosure () -> String, _ change: () -> Void) {
-        let wasNearBottom = isNearBottom
+        let wasNearBottom = followsTail
         let anchors = wasNearBottom ? [] : visibleAnchors()
         var restored = false
         UIView.performWithoutAnimation {
