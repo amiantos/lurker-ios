@@ -1801,8 +1801,12 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     /// jump is the one animated scroll this screen makes, but not the only one UIKit can (a
     /// VoiceOver page scroll, Page Up on a hardware keyboard), and those end where they end.
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        trace("ride: settled ours=\(rideStartedAt != nil)")
-        guard rideStartedAt != nil else { return }
+        // A ride UIKit dropped without a word leaves its time behind: past the limit it's stale,
+        // and this is somebody else's scroll ending.
+        let ours = rideStartedAt.map { CACurrentMediaTime() - $0 < Self.rideLimit } ?? false
+        trace("ride: settled ours=\(ours)")
+        rideStartedAt = nil
+        guard ours else { return }
         scrollToBottom()
     }
 
