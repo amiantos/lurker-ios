@@ -1500,20 +1500,20 @@ final class LurkerClient {
     /// Fold a category to its header, or open it (`set-category-collapsed`).
     @discardableResult
     func setCategoryCollapsed(id: Int, collapsed: Bool) -> Bool {
-        send(["type": "set-category-collapsed", "id": id, "collapsed": collapsed])
+        send(FoldVerb.category(id: id, collapsed: collapsed))
     }
 
     /// The same for Friends or Favorites (`set-section-collapsed`).
     @discardableResult
     func setSectionCollapsed(_ section: SidebarSection, collapsed: Bool) -> Bool {
-        send(["type": "set-section-collapsed", "section": section.rawValue, "collapsed": collapsed])
+        send(FoldVerb.section(section, collapsed: collapsed))
     }
 
     /// The same for a network (`set-network-collapsed`, lurker#1432), echoed to every device as
     /// `network-collapsed-changed`.
     @discardableResult
     func setNetworkCollapsed(networkId: Int, collapsed: Bool) -> Bool {
-        send(["type": "set-network-collapsed", "networkId": networkId, "collapsed": collapsed])
+        send(FoldVerb.network(id: networkId, collapsed: collapsed))
     }
 
     /// Report whether the user can actually SEE the app (#490).

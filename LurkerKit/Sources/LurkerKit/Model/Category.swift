@@ -116,6 +116,21 @@ extension CategoryWrite {
     }
 }
 
+/// The three fold messages, each its own verb on the wire.
+enum FoldVerb {
+    static func category(id: Int, collapsed: Bool) -> [String: Any] {
+        ["type": "set-category-collapsed", "id": id, "collapsed": collapsed]
+    }
+
+    static func section(_ section: SidebarSection, collapsed: Bool) -> [String: Any] {
+        ["type": "set-section-collapsed", "section": section.rawValue, "collapsed": collapsed]
+    }
+
+    static func network(id: Int, collapsed: Bool) -> [String: Any] {
+        ["type": "set-network-collapsed", "networkId": id, "collapsed": collapsed]
+    }
+}
+
 /// What a folded group still lists (lurker#1432): the buffer you are in, and any with a
 /// highlight or unread lines, which stay one tap away. The web's `utils/networkFold.ts`, and
 /// one rule for a folded network, category, Friends and Favorites alike.

@@ -210,6 +210,21 @@ final class CategoriesTests: XCTestCase {
         )
     }
 
+    func testFoldVerbs() {
+        XCTAssertEqual(
+            json(FoldVerb.category(id: 5, collapsed: true)),
+            ["type": "set-category-collapsed", "id": 5, "collapsed": true]
+        )
+        XCTAssertEqual(
+            json(FoldVerb.section(.favorites, collapsed: false)),
+            ["type": "set-section-collapsed", "section": "favorites", "collapsed": false]
+        )
+        XCTAssertEqual(
+            json(FoldVerb.network(id: 3, collapsed: true)),
+            ["type": "set-network-collapsed", "networkId": 3, "collapsed": true]
+        )
+    }
+
     func testTakingABufferOutSendsAnExplicitNull() throws {
         // `categoryId` missing is no command at all; null is the one that takes it out.
         let verb = CategoryWrite.place(BufferKey(networkId: 1, target: "#ops"), categoryId: nil).verb()

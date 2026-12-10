@@ -307,7 +307,8 @@ final class BufferListViewController: UICollectionViewController {
         let storedIds: [Int]
         let burst: Int
     }
-    private var categoryDrop: CategoryDrop?
+    /// One per category, so a drop in a second one doesn't let go of the first's.
+    private var categoryDrops: [Int: CategoryDrop] = [:]
     /// Every category's stored order when the live drag lifted, by id.
     private var categoryOrdersAtDragStart: [Int: [Int]]?
 
@@ -606,7 +607,7 @@ final class BufferListViewController: UICollectionViewController {
             optimisticFavoriteOrder = nil
             favoritesAtDrop = nil
         }
-        if let drop = categoryDrop, state.burstGeneration != drop.burst { categoryDrop = nil }
+        categoryDrops = categoryDrops.filter { $0.value.burst == state.burstGeneration }
         // The title is in the bar, not the list, so it tracks connection regardless of
         // whether the roster below is worth rebuilding. `apply` no-ops when nothing it shows
         // has moved.
@@ -1579,13 +1580,11 @@ final class BufferListViewController: UICollectionViewController {
     /// `state.categories` with a just-dropped row order applied until its echo, for the reason
     /// `orderedFavorites(_:)` gives. Any change to the categories is authoritative and drops it.
     private func orderedCategories(_ state: ChatState) -> [BufferCategory] {
-        guard let drop = categoryDrop else { return state.categories }
-        guard Self.bufferOrders(state.categories)[drop.categoryId] == drop.storedIds else {
-            categoryDrop = nil
-            return state.categories
-        }
+        guard !categoryDrops.isEmpty else { return state.categories }
+        let stored = Self.bufferOrders(state.categories)
+        categoryDrops = categoryDrops.filter { stored[$0.key] == $0.value.storedIds }
         return state.categories.map { category in
-            guard category.id == drop.categoryId else { return category }
+            guard let drop = categoryDrops[category.id] else { return category }
             let byId = Dictionary(category.buffers.map { ($0.bufferId, $0) }, uniquingKeysWith: { a, _ in a })
             var category = category
             category.buffers = drop.bufferIds.compactMap { byId[$0] }
@@ -2187,7 +2186,7 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         // drag end would otherwise restore the store's pre-drop order (a visible snap
         // home, and a corrupt base for a quick second drag). See orderedFavorites(_:).
         if case .category(let categoryId) = sectionID {
-            categoryDrop = CategoryDrop(
+            categoryDrops[categoryId] = CategoryDrop(
                 categoryId: categoryId, bufferIds: reorderedIds,
                 storedIds: Self.bufferOrders(state.categories)[categoryId] ?? [], burst: state.burstGeneration
             )
