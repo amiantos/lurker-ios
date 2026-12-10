@@ -514,8 +514,9 @@ struct NetworkSnapshot: Equatable, Sendable {
     /// closed.
     var pinned: [String] = []
     /// Whether the buffer list folds this network down to its header (lurker#1432): the
-    /// connect-time seed for what `network-collapsed-changed` then replaces.
-    var collapsed = false
+    /// connect-time seed for what `network-collapsed-changed` then replaces. Nil from a server
+    /// that predates the fold and says nothing.
+    var collapsed: Bool?
     /// Peers with a live DCC chat on this network (lurker#270) — listed for a disconnected
     /// network too, because a chat's socket outlives the IRC link.
     var dccChats: [String] = []

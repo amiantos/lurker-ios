@@ -111,6 +111,9 @@ public struct ChatState: Sendable {
     /// `network-collapsed-changed`. A set and not a field on `Network`, whose rows the roster
     /// merge rewrites.
     public var foldedNetworks: Set<Int> = []
+    /// Whether this server folds networks at all: it has stated a fold, in a snapshot or a
+    /// frame. One that predates it would refuse the verb and never keep the fold.
+    public var networkFoldKnown = false
     /// Saved-message ids — what the bookmark toggle reads. **Read through
     /// `isBookmarked(_:)`.**
     ///
@@ -1499,6 +1502,7 @@ final class LurkerStore {
         case .networkCollapsedChanged(let networkId, let collapsed):
             var next = state
             if collapsed { next.foldedNetworks.insert(networkId) } else { next.foldedNetworks.remove(networkId) }
+            next.networkFoldKnown = true
             return next
         case .reaction(let change):
             var next = state
@@ -2058,10 +2062,9 @@ final class LurkerStore {
             // device was away has to disappear here rather than survive as a leftover.
             next.pinned[snapshot.id] = snapshot.pinned
             // And for the fold: the snapshot states it for every network it names.
-            if snapshot.collapsed {
-                next.foldedNetworks.insert(snapshot.id)
-            } else {
-                next.foldedNetworks.remove(snapshot.id)
+            if let collapsed = snapshot.collapsed {
+                next.networkFoldKnown = true
+                if collapsed { next.foldedNetworks.insert(snapshot.id) } else { next.foldedNetworks.remove(snapshot.id) }
             }
         }
         return next

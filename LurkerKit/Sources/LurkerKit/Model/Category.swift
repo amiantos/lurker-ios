@@ -29,8 +29,12 @@ public struct BufferCategory: Equatable, Sendable, Identifiable {
         self.buffers = buffers
     }
 
-    /// The longest name a category takes. The server cuts at the same length.
+    /// The longest name a category takes, in UTF-16 units as the server and the web count
+    /// them: an emoji is two.
     public static let nameMax = 64
+
+    /// Whether the server will keep this name whole.
+    public static func fits(_ name: String) -> Bool { name.utf16.count <= nameMax }
 
     /// A name as the server will store it: trimmed, with each run of whitespace made one space.
     /// Not cut to `nameMax`: a caller says so instead of shortening what was typed.

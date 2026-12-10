@@ -48,8 +48,10 @@ enum CategoryNamePrompt {
             field.addAction(UIAction { [weak alert, weak field] _ in
                 guard let field else { return }
                 // Not while an IME is composing: cutting marked text commits half a character.
-                if field.markedTextRange == nil, let text = field.text, text.count > BufferCategory.nameMax {
-                    field.text = String(text.prefix(BufferCategory.nameMax))
+                // Whole characters come off the end, so an emoji is never cut in two.
+                if field.markedTextRange == nil, var text = field.text, !BufferCategory.fits(text) {
+                    while !BufferCategory.fits(text) { text.removeLast() }
+                    field.text = text
                 }
                 let name = BufferCategory.normalized(field.text ?? "")
                 // Another category's name is taken. This one's own, in another case, is not.
@@ -57,7 +59,7 @@ enum CategoryNamePrompt {
                 let taken = other.flatMap { $0.id == renaming?.id ? nil : $0 }
                 alert?.message = taken.map { "There is already a category named \($0.name)." } ?? note
                 confirm.isEnabled = !name.isEmpty && taken == nil && name != renaming?.name
-                    && name.count <= BufferCategory.nameMax
+                    && BufferCategory.fits(name)
             }, for: .editingChanged)
         }
         host.present(alert, animated: true)

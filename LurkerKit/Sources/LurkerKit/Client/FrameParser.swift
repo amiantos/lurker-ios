@@ -72,8 +72,10 @@ enum FrameParser {
         case "categories-changed":
             // Every category whole, replace wholesale, as `favorites-changed` is. An entry
             // without an id can't be addressed by any command, so it isn't kept.
+            // Nor a second one under an id already taken: the list keys its sections by id.
+            var seen = Set<Int>()
             let categories = obj.objects("categories").compactMap { category -> BufferCategory? in
-                guard let id = category.intOrNull("id") else { return nil }
+                guard let id = category.intOrNull("id"), seen.insert(id).inserted else { return nil }
                 return BufferCategory(
                     id: id,
                     name: category.string("name"),
@@ -536,7 +538,7 @@ enum FrameParser {
                 notifyAlways: parseChannelNotify(network["channelNotify"]),
                 away: parseAwayState(network["away"]),
                 pinned: (network["pinned"] as? [String]) ?? [],
-                collapsed: network.bool("collapsed"),
+                collapsed: network["collapsed"] as? Bool,
                 dccChats: nonEmptyStrings(network["dccChats"]),
                 dccChatOffers: nonEmptyStrings(network["dccChatOffers"]),
                 tagSupport: tagSupport(network),

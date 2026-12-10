@@ -830,7 +830,9 @@ public enum CommandParser {
         // Every form below reads the categories: a name is found, or found taken, in them. Made
         // against a set still in flight that would be a confident "no category named Work".
         guard let categories else {
-            return [.info("Your categories haven't arrived yet — try again once you're connected.")]
+            return [.info(
+                "Your categories haven't arrived. Try again once you're connected; they need a server on Lurker 2.9.0 or later."
+            )]
         }
         func named(_ name: String) -> BufferCategory? {
             let want = BufferCategory.normalized(name).lowercased()
@@ -863,13 +865,13 @@ public enum CommandParser {
         case .list:
             return [.info(categoryListing(categories))]
         case .add(let name):
-            guard name.count <= BufferCategory.nameMax else {
+            guard BufferCategory.fits(name) else {
                 return fail("a name is \(BufferCategory.nameMax) characters at most.")
             }
             if let taken = named(name) { return fail("there is already a category named \"\(taken.name)\".") }
             return [.category(.create(name: name, placing: nil), receipt: "added category \(name).")]
         case .rename(let name, let to):
-            guard to.count <= BufferCategory.nameMax else {
+            guard BufferCategory.fits(to) else {
                 return fail("a name is \(BufferCategory.nameMax) characters at most.")
             }
             guard let from = named(name) else { return missing(name) }

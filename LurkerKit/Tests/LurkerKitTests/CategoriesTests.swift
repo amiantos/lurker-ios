@@ -62,6 +62,16 @@ final class CategoriesTests: XCTestCase {
         XCTAssertEqual(categories.map(\.name), ["Real"])
     }
 
+    func testARepeatedCategoryIdKeepsTheFirst() {
+        let frame = FrameParser.parseWs(
+            ##"{"kind":"categories-changed","categories":[{"id":2,"name":"One","buffers":[]},{"id":2,"name":"Two","buffers":[]}]}"##
+        )
+        guard case let .categoriesChanged(categories, _) = frame else {
+            return XCTFail("expected categoriesChanged, got \(frame)")
+        }
+        XCTAssertEqual(categories.map(\.name), ["One"])
+    }
+
     func testNetworkCollapsedChangedNeedsBothFields() {
         XCTAssertEqual(
             FrameParser.parseWs(##"{"kind":"network-collapsed-changed","networkId":4,"collapsed":true}"##),
@@ -131,8 +141,10 @@ final class CategoriesTests: XCTestCase {
         let folded = FrameParser.parseWs(
             ##"{"kind":"snapshot","networks":[{"networkId":2,"state":"connected","nick":"me","channels":[],"collapsed":true},{"networkId":3,"state":"connected","nick":"me","channels":[]}]}"##
         )
+        XCTAssertFalse(store.state.networkFoldKnown)
         store.apply(folded)
         XCTAssertEqual(store.state.foldedNetworks, [2])
+        XCTAssertTrue(store.state.networkFoldKnown)
 
         store.apply(.networkCollapsedChanged(networkId: 3, collapsed: true))
         store.apply(.networkCollapsedChanged(networkId: 2, collapsed: false))
@@ -143,6 +155,15 @@ final class CategoriesTests: XCTestCase {
             ##"{"kind":"snapshot","networks":[{"networkId":3,"state":"connected","nick":"me","channels":[],"collapsed":false}]}"##
         )
         store.apply(opened)
+        XCTAssertTrue(store.state.foldedNetworks.isEmpty)
+    }
+
+    func testAServerThatPredatesTheFoldSaysNothingAboutIt() {
+        let store = LurkerStore()
+        store.apply(FrameParser.parseWs(
+            ##"{"kind":"snapshot","networks":[{"networkId":2,"state":"connected","nick":"me","channels":[]}]}"##
+        ))
+        XCTAssertFalse(store.state.networkFoldKnown, "silence is not a statement that it's open")
         XCTAssertTrue(store.state.foldedNetworks.isEmpty)
     }
 
@@ -364,6 +385,12 @@ final class CategoriesTests: XCTestCase {
             info(run("/category add " + String(repeating: "a", count: 65))),
             "/category: a name is 64 characters at most."
         )
+        // Counted as the server counts: an emoji is two.
+        XCTAssertEqual(
+            info(run("/category add " + String(repeating: "🎉", count: 33))),
+            "/category: a name is 64 characters at most."
+        )
+        XCTAssertEqual(run("/category add " + String(repeating: "🎉", count: 32)).count, 1)
     }
 
     func testRenameTakesItsOwnNameInAnotherCaseButNotAnothers() {
@@ -451,7 +478,7 @@ final class CategoriesTests: XCTestCase {
         guard case .command(let effects) = CommandParser.parse(
             "/category add Work", networkId: 1, target: "#chan", categories: nil
         ) else { return XCTFail("expected a command") }
-        XCTAssertEqual(info(effects), "Your categories haven't arrived yet — try again once you're connected.")
+        XCTAssertTrue(info(effects).hasPrefix("Your categories haven't arrived."), info(effects))
         // A line that is wrong whatever the categories are still says so.
         guard case .command(let usage) = CommandParser.parse(
             "/category rename Work", networkId: 1, target: "#chan", categories: nil
@@ -463,8 +490,31 @@ final class CategoriesTests: XCTestCase {
         let model = viewModel()
         let ops = BufferKey(networkId: 1, target: "#ops")
         model.send(ops, text: "/category add Later")
+        // The line `report` prints for a write that reached no socket, and not the receipt.
+        XCTAssertEqual(
+            model.state.messages[ops.id]?.last?.text,
+            "Not sent — you're not connected. Try again once you're back."
+        )
+    }
+
+    func testAServerThatNeverSentCategoriesGetsNoReceipt() {
+        let model = ChatViewModel(
+            sessions: SessionStore(service: "chat.lurker.tests.categories"),
+            settingsCache: SettingsCache(defaults: UserDefaults(suiteName: "chat.lurker.tests.categories")!)
+        )
+        model.handle(.socketOpen)
+        model.handle(.snapshot(
+            [NetworkSnapshot(
+                id: 1, state: .connected, nick: "me",
+                channels: [ChannelSnapshot(name: "#ops", topic: nil, members: [])]
+            )],
+            globalIgnores: [], uploadLimits: .unstated
+        ))
+        model.handle(.backlogComplete)
+        let ops = BufferKey(networkId: 1, target: "#ops")
+        model.send(ops, text: "/category add Later")
         let said = model.state.messages[ops.id]?.last?.text ?? ""
-        XCTAssertFalse(said.contains("added category"), said)
+        XCTAssertTrue(said.hasPrefix("Your categories haven't arrived."), said)
     }
 }
 

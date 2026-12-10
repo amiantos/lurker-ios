@@ -1203,8 +1203,10 @@ public final class ChatViewModel {
             // Same latch, same reason: `/relay` with no arguments is a claim about which bots are
             // marked, and an empty set mid-burst would answer "none" for a network that has some.
             relayBots: store.state.backlogComplete ? store.state.relayBots : nil,
-            // And again: `/category` finds a name, or finds it taken, in these.
-            categories: store.state.backlogComplete ? store.state.categories : nil,
+            // `/category` finds a name, or finds it taken, in these. Nil until the server has
+            // sent them, which a server that predates categories never does: its silence is
+            // not an empty list, and a receipt there would be for nothing.
+            categories: store.state.categoriesKnown ? store.state.categories : nil,
             // `/quiet` and the mode shortcuts read the network's vocabulary; nil until its burst
             // ends, which the parser reads as unknown rather than as the RFC defaults.
             modeSpec: key.networkId.flatMap { store.state.networks[$0]?.modeSpec },

@@ -298,14 +298,22 @@ final class BufferListViewController: UICollectionViewController {
     private var favoritesAtDragStart: [FavoriteEntry]?
     /// The same three for a row dropped inside a category: the order awaiting its echo, the
     /// categories it permutes, and the burst it was made in. See `orderedCategories(_:)`.
+    ///
+    /// `storedIds` is that one category's order in the store at the drop. Only it is compared:
+    /// a fold or a rename, here or elsewhere, moves no row.
     private struct CategoryDrop {
         let categoryId: Int
         let bufferIds: [Int]
-        let categories: [BufferCategory]
+        let storedIds: [Int]
         let burst: Int
     }
     private var categoryDrop: CategoryDrop?
-    private var categoriesAtDragStart: [BufferCategory]?
+    /// Every category's stored order when the live drag lifted, by id.
+    private var categoryOrdersAtDragStart: [Int: [Int]]?
+
+    private static func bufferOrders(_ categories: [BufferCategory]) -> [Int: [Int]] {
+        Dictionary(categories.map { ($0.id, $0.buffers.map(\.bufferId)) }, uniquingKeysWith: { a, _ in a })
+    }
 
     init(viewModel: ChatViewModel) {
         self.viewModel = viewModel
@@ -468,6 +476,7 @@ final class BufferListViewController: UICollectionViewController {
                     && $0.categoriesKnown == $1.categoriesKnown
                     && $0.foldedSections == $1.foldedSections
                     && $0.foldedNetworks == $1.foldedNetworks
+                    && $0.networkFoldKnown == $1.networkFoldKnown
                     // Muting is an ignore rule (lurker #359), so a mute set on another device
                     // moves nothing else on this screen — without this, a badge stays loud
                     // until some unrelated change happens to let a rebuild through.
@@ -719,7 +728,9 @@ final class BufferListViewController: UICollectionViewController {
     /// its own.
     private func updatePlaceholder() {
         let placeholder = BufferListPlaceholder.of(
-            hasBuffers: !sections.isEmpty,
+            // A category's header alone is not a buffer: an empty one mustn't hide "No networks
+            // yet" from an account whose last network went.
+            hasBuffers: sections.contains { !$0.rows.isEmpty || $0.header.log != nil },
             hasNetworks: !state.networks.isEmpty,
             backlogComplete: state.backlogComplete
         )
@@ -1569,7 +1580,7 @@ final class BufferListViewController: UICollectionViewController {
     /// `orderedFavorites(_:)` gives. Any change to the categories is authoritative and drops it.
     private func orderedCategories(_ state: ChatState) -> [BufferCategory] {
         guard let drop = categoryDrop else { return state.categories }
-        guard state.categories == drop.categories else {
+        guard Self.bufferOrders(state.categories)[drop.categoryId] == drop.storedIds else {
             categoryDrop = nil
             return state.categories
         }
@@ -1700,8 +1711,9 @@ final class BufferListViewController: UICollectionViewController {
             // placeholder surviving where its fix didn't reach, and it reads as a real name.
             title: network?.displayName ?? Network.unnamedDisplayName,
             log: log.map { rosterRow($0, state) },
-            fold: .network(networkId),
-            folded: state.foldedNetworks.contains(networkId)
+            // Only on a server that folds networks: see `networkFoldKnown`.
+            fold: state.networkFoldKnown ? .network(networkId) : nil,
+            folded: state.networkFoldKnown && state.foldedNetworks.contains(networkId)
         )
         if let network {
             // Layered outside-in like every other status light: while this app's own socket is
@@ -2011,7 +2023,7 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         item.localObject = row(at: indexPath)?.buffer.key.id
         dragSourceSection = indexPath.section
         favoritesAtDragStart = state.favorites
-        categoriesAtDragStart = state.categories
+        categoryOrdersAtDragStart = Self.bufferOrders(state.categories)
         return [item]
     }
 
@@ -2106,8 +2118,10 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         else { return }
         // Each kind of group against its own list: a favorite's drop doesn't care that a
         // category was folded on another device meanwhile.
-        if case .category = sectionID {
-            guard state.categories == categoriesAtDragStart else { return }
+        if case .category(let categoryId) = sectionID {
+            guard let lifted = categoryOrdersAtDragStart?[categoryId],
+                  Self.bufferOrders(state.categories)[categoryId] == lifted
+            else { return }
         } else {
             guard state.favorites == favoritesAtDragStart else { return }
         }
@@ -2175,7 +2189,7 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         if case .category(let categoryId) = sectionID {
             categoryDrop = CategoryDrop(
                 categoryId: categoryId, bufferIds: reorderedIds,
-                categories: state.categories, burst: state.burstGeneration
+                storedIds: Self.bufferOrders(state.categories)[categoryId] ?? [], burst: state.burstGeneration
             )
         } else {
             favoritesAtDrop = state.favorites
@@ -2216,7 +2230,7 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         // model that no longer exists.
         dragSourceSection = nil
         favoritesAtDragStart = nil
-        categoriesAtDragStart = nil
+        categoryOrdersAtDragStart = nil
         guard rebuildDeferredByDrag else { return }
         rebuild()
     }
