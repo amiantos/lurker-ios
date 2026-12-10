@@ -97,6 +97,23 @@ public struct ChatState: Sendable {
     /// `favorites-changed`. The UI splits it by kind — DMs → Friends, channels →
     /// Favorites.
     public var favorites: [FavoriteEntry] = []
+    /// The user's custom categories (lurker#1531), in sidebar order: seeded and replaced whole
+    /// by `categories-changed`. Empty on a server that predates them.
+    public var categories: [BufferCategory] = []
+    /// Whether this server has said anything about categories at all. An empty list alone
+    /// can't tell "none yet" from a server that predates them, where a New Category… item
+    /// would be a tap that does nothing.
+    public var categoriesKnown = false
+    /// The built-in sections that are folded to their header (`categories-changed`'s
+    /// `sections`).
+    public var foldedSections: Set<SidebarSection> = []
+    /// The networks folded to their header (lurker#1432): the snapshot's `collapsed`, then
+    /// `network-collapsed-changed`. A set and not a field on `Network`, whose rows the roster
+    /// merge rewrites.
+    public var foldedNetworks: Set<Int> = []
+    /// Whether this server folds networks at all: it has stated a fold, in a snapshot or a
+    /// frame. One that predates it would refuse the verb and never keep the fold.
+    public var networkFoldKnown = false
     /// Saved-message ids — what the bookmark toggle reads. **Read through
     /// `isBookmarked(_:)`.**
     ///
@@ -472,6 +489,7 @@ public struct ChatState: Sendable {
         networks[id] = nil
         peerPresence[id] = nil
         pinned[id] = nil
+        foldedNetworks.remove(id)
         nickNotes = nickNotes.removing(networkId: id)
         userMetadata = userMetadata.removing(networkId: id)
         whois[id] = nil
@@ -867,6 +885,17 @@ public struct ChatState: Sendable {
     /// future fold correction would have to chase individually.
     public func isFavorite(_ key: BufferKey) -> Bool {
         favorites.contains { $0.key.id == key.id }
+    }
+
+    /// The category a buffer is filed in, or nil. Keyed as `isFavorite` is.
+    public func category(of key: BufferKey) -> BufferCategory? {
+        categories.first { $0.buffers.contains { $0.key.id == key.id } }
+    }
+
+    /// A category by name, without case, as the server holds names unique.
+    public func category(named name: String) -> BufferCategory? {
+        let want = BufferCategory.normalized(name).lowercased()
+        return categories.first { $0.name.lowercased() == want }
     }
 
     /// Whether every message in this channel notifies — its `notify_always` flag, the "All
@@ -1461,6 +1490,20 @@ final class LurkerStore {
             var next = state
             next.favorites = favorites
             return next
+        case .categoriesChanged(let categories, let sections):
+            var next = state
+            next.categories = categories
+            next.categoriesKnown = true
+            for (section, folded) in [(SidebarSection.friends, sections.friends), (.favorites, sections.favorites)] {
+                guard let folded else { continue }
+                if folded { next.foldedSections.insert(section) } else { next.foldedSections.remove(section) }
+            }
+            return next
+        case .networkCollapsedChanged(let networkId, let collapsed):
+            var next = state
+            if collapsed { next.foldedNetworks.insert(networkId) } else { next.foldedNetworks.remove(networkId) }
+            next.networkFoldKnown = true
+            return next
         case .reaction(let change):
             var next = state
             next.applyReaction(change)
@@ -1627,6 +1670,16 @@ final class LurkerStore {
                     entry.bufferId == bufferId
                         ? FavoriteEntry(networkId: entry.networkId, target: to, bufferId: bufferId)
                         : entry
+                }
+                // A category's entries carry target strings the same way, and are rewritten the
+                // same way: left alone, the renamed buffer would drop back under its network
+                // until the next `categories-changed`.
+                for index in next.categories.indices {
+                    next.categories[index].buffers = next.categories[index].buffers.map { entry in
+                        entry.bufferId == bufferId
+                            ? CategoryEntry(networkId: entry.networkId, target: to, bufferId: bufferId)
+                            : entry
+                    }
                 }
             }
             return next
@@ -2008,6 +2061,11 @@ final class LurkerStore {
             // Same rule for pins, and the same reason: a pin dropped from the web while this
             // device was away has to disappear here rather than survive as a leftover.
             next.pinned[snapshot.id] = snapshot.pinned
+            // And for the fold: the snapshot states it for every network it names.
+            if let collapsed = snapshot.collapsed {
+                next.networkFoldKnown = true
+                if collapsed { next.foldedNetworks.insert(snapshot.id) } else { next.foldedNetworks.remove(snapshot.id) }
+            }
         }
         return next
     }

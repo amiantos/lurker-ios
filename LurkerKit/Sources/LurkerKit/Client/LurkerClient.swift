@@ -1489,6 +1489,33 @@ final class LurkerClient {
         send(["type": "reorder-favorites", "bufferIds": bufferIds])
     }
 
+    /// One change to the user's custom categories (lurker#1531). Nothing is written locally:
+    /// the server answers every one with `categories-changed`, refused or not, and that frame
+    /// is what the list is drawn from. False when it went nowhere.
+    @discardableResult
+    func writeCategory(_ write: CategoryWrite, bufferId: Int? = nil) -> Bool {
+        send(write.verb(bufferId: bufferId))
+    }
+
+    /// Fold a category to its header, or open it (`set-category-collapsed`).
+    @discardableResult
+    func setCategoryCollapsed(id: Int, collapsed: Bool) -> Bool {
+        send(FoldVerb.category(id: id, collapsed: collapsed))
+    }
+
+    /// The same for Friends or Favorites (`set-section-collapsed`).
+    @discardableResult
+    func setSectionCollapsed(_ section: SidebarSection, collapsed: Bool) -> Bool {
+        send(FoldVerb.section(section, collapsed: collapsed))
+    }
+
+    /// The same for a network (`set-network-collapsed`, lurker#1432), echoed to every device as
+    /// `network-collapsed-changed`.
+    @discardableResult
+    func setNetworkCollapsed(networkId: Int, collapsed: Bool) -> Bool {
+        send(FoldVerb.network(id: networkId, collapsed: collapsed))
+    }
+
     /// Report whether the user can actually SEE the app (#490).
     ///
     /// This is the gate the server's push decision hangs on: it suppresses push while any

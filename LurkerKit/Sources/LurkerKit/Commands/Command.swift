@@ -93,6 +93,9 @@ public enum CommandEffect: Equatable, Sendable {
     /// rides along and is withheld when the verb never reached a socket, exactly as it does for
     /// the two ignore effects above.
     case setRelayBot(networkId: Int, nick: String, marked: Bool, pattern: String, receipt: String)
+    /// Ask the server for one change to the user's categories (lurker#1531). `receipt` is
+    /// withheld when the verb never reached a socket, as the ignore and relay receipts are.
+    case category(CategoryWrite, receipt: String)
     /// Open a person's profile (#12) — what `/whois` does now.
     ///
     /// ⚠ Deliberately NOT paired with a `.raw("WHOIS …")`. The profile asks for itself on
@@ -479,6 +482,17 @@ public enum CommandRegistry {
                     args: [ArgSpec("list|add|remove", .word, optional: true),
                            ArgSpec("nick", .nick, optional: true),
                            ArgSpec("pattern", .text, optional: true, rest: true)]),
+        CommandSpec(["category", "cat"], .app, "Custom categories in the buffer list",
+                    forms: [
+                        [ArgSpec("list", .keyword, optional: true)],
+                        [ArgSpec("add", .keyword), ArgSpec("name", .text, rest: true)],
+                        [ArgSpec("rename", .keyword), ArgSpec("name", .word), ArgSpec("new name", .word)],
+                        [ArgSpec("remove", .keyword), ArgSpec("name", .text, rest: true)],
+                        [ArgSpec("order", .keyword), ArgSpec("name", .word), ArgSpec("position", .word)],
+                        [ArgSpec("move", .keyword), ArgSpec("buffer", .word, optional: true),
+                         ArgSpec("name", .text, rest: true)],
+                        [ArgSpec("unmove", .keyword), ArgSpec("buffer", .word, optional: true)],
+                    ], networkAgnostic: true),
         CommandSpec(["commands"], .app, "List the commands you can run", networkAgnostic: true),
     ]
 
