@@ -69,6 +69,38 @@ enum FrameParser {
                     bufferId: entry.int("bufferId")
                 )
             })
+        case "categories-changed":
+            // Every category whole, replace wholesale, as `favorites-changed` is. An entry
+            // without an id can't be addressed by any command, so it isn't kept.
+            let categories = obj.objects("categories").compactMap { category -> BufferCategory? in
+                guard let id = category.intOrNull("id") else { return nil }
+                return BufferCategory(
+                    id: id,
+                    name: category.string("name"),
+                    collapsed: category.bool("collapsed"),
+                    buffers: category.objects("buffers").map { entry in
+                        CategoryEntry(
+                            networkId: entry.int("networkId"),
+                            target: entry.string("target"),
+                            bufferId: entry.int("bufferId")
+                        )
+                    }
+                )
+            }
+            // ⚠ Optional reads: a frame that doesn't state a section's fold leaves it alone, and
+            // `bool` would turn that silence into "open".
+            let sections = obj["sections"] as? [String: Any]
+            func folded(_ section: SidebarSection) -> Bool? {
+                (sections?[section.rawValue] as? [String: Any])?["collapsed"] as? Bool
+            }
+            return .categoriesChanged(
+                categories, sections: SectionFolds(friends: folded(.friends), favorites: folded(.favorites))
+            )
+        case "network-collapsed-changed":
+            // Both fields or nothing: a frame missing its boolean says nothing about the fold.
+            guard let networkId = obj.intOrNull("networkId"), let collapsed = obj["collapsed"] as? Bool
+            else { return .ignored }
+            return .networkCollapsedChanged(networkId: networkId, collapsed: collapsed)
         case "draft-snapshot":
             return .draftSnapshot(obj.objects("drafts").compactMap(parseDraftEntry))
         case "draft-updated":
@@ -504,6 +536,7 @@ enum FrameParser {
                 notifyAlways: parseChannelNotify(network["channelNotify"]),
                 away: parseAwayState(network["away"]),
                 pinned: (network["pinned"] as? [String]) ?? [],
+                collapsed: network.bool("collapsed"),
                 dccChats: nonEmptyStrings(network["dccChats"]),
                 dccChatOffers: nonEmptyStrings(network["dccChatOffers"]),
                 tagSupport: tagSupport(network),

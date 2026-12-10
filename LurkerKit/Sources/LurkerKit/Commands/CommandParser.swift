@@ -85,6 +85,7 @@ public enum CommandParser {
         target: String,
         ignores: IgnoreSet? = .empty,
         relayBots: RelayBotSet? = .empty,
+        categories: [BufferCategory]? = [],
         modeSpec: ModeSpec? = nil,
         hasBuffer: (String) -> Bool = { _ in false },
         now: Date = Date()
@@ -118,7 +119,7 @@ public enum CommandParser {
         return .command(resolve(
             verb: verb, fullBody: body, argLine: argLine, rest: rest,
             networkId: networkId, target: target, ignores: ignores, relayBots: relayBots,
-            modeSpec: modeSpec, hasBuffer: hasBuffer, now: now
+            categories: categories, modeSpec: modeSpec, hasBuffer: hasBuffer, now: now
         ))
     }
 
@@ -133,6 +134,7 @@ public enum CommandParser {
         target: String,
         ignores: IgnoreSet?,
         relayBots: RelayBotSet?,
+        categories: [BufferCategory]?,
         modeSpec: ModeSpec?,
         hasBuffer: (String) -> Bool,
         now: Date
@@ -164,6 +166,13 @@ public enum CommandParser {
             return resolveIgnore(argLine: argLine, networkId: networkId, ignores: ignores, now: now)
         case "unignore":
             return resolveUnignore(argLine: argLine, networkId: networkId, ignores: ignores, now: now)
+        // Categories are the account's, not a network's: listing, making and ordering them runs
+        // anywhere. Only filing a buffer needs one, and that is checked where it's read.
+        case "category", "cat":
+            return resolveCategory(
+                argLine: argLine, networkId: networkId, target: target,
+                categories: categories, hasBuffer: hasBuffer
+            )
         // Intercepted rather than rawed, and above the gate because none of them is about a
         // network: `SERVER` is a server-to-server command, and what people mean by it (and by the
         // web's `/network` verbs) is a form on this client. The rest are the web's app commands,
@@ -799,6 +808,134 @@ public enum CommandParser {
                 receipt: "unmarked \(nick) as a relay bot."
             )]
         }
+    }
+
+    // MARK: - Categories (lurker#1531)
+
+    /// `/category`: with no arguments the listing, otherwise one change to ask the server for.
+    ///
+    /// Resolved against the categories as they stand, so a name already taken or not found is
+    /// caught before anything is sent. Nothing is written locally: the change is drawn when
+    /// `categories-changed` lands.
+    private static func resolveCategory(
+        argLine: String,
+        networkId: Int?,
+        target: String,
+        categories: [BufferCategory]?,
+        hasBuffer: (String) -> Bool
+    ) -> [CommandEffect] {
+        func fail(_ message: String) -> [CommandEffect] { [.info("/category: \(message)")] }
+        let parsed = CategoryArgs.parse(argLine)
+        if case .failure(let message) = parsed { return fail(message) }
+        // Every form below reads the categories: a name is found, or found taken, in them. Made
+        // against a set still in flight that would be a confident "no category named Work".
+        guard let categories else {
+            return [.info("Your categories haven't arrived yet — try again once you're connected.")]
+        }
+        func named(_ name: String) -> BufferCategory? {
+            let want = BufferCategory.normalized(name).lowercased()
+            return categories.first { $0.name.lowercased() == want }
+        }
+        func missing(_ name: String) -> [CommandEffect] { fail("no category named \"\(name)\". /category list") }
+        func holder(of key: BufferKey) -> BufferCategory? {
+            categories.first { $0.buffers.contains { $0.key.id == key.id } }
+        }
+        // The buffer a subcommand acts on: the one named, on this network, or the one the
+        // command was typed in. A failure is why there isn't one.
+        func buffer(_ name: String?) -> Result<BufferKey, CategoryRefusal> {
+            guard let networkId else {
+                return .failure(.init("run this from a buffer on the network, not here."))
+            }
+            guard let name else {
+                return target.hasPrefix(":")
+                    ? .failure(.init("a server buffer stays with its network. Name a channel or a DM."))
+                    : .success(BufferKey(networkId: networkId, target: target))
+            }
+            guard !name.hasPrefix(":"), hasBuffer(name) else {
+                return .failure(.init("no open buffer named \(name) on this network."))
+            }
+            return .success(BufferKey(networkId: networkId, target: name))
+        }
+
+        switch parsed {
+        case .failure(let message):
+            return fail(message)
+        case .list:
+            return [.info(categoryListing(categories))]
+        case .add(let name):
+            guard name.count <= BufferCategory.nameMax else {
+                return fail("a name is \(BufferCategory.nameMax) characters at most.")
+            }
+            if let taken = named(name) { return fail("there is already a category named \"\(taken.name)\".") }
+            return [.category(.create(name: name, placing: nil), receipt: "added category \(name).")]
+        case .rename(let name, let to):
+            guard to.count <= BufferCategory.nameMax else {
+                return fail("a name is \(BufferCategory.nameMax) characters at most.")
+            }
+            guard let from = named(name) else { return missing(name) }
+            // Its own name in another case is a rename; another's name is taken.
+            if let taken = named(to), taken.id != from.id {
+                return fail("there is already a category named \"\(taken.name)\".")
+            }
+            return [.category(.rename(id: from.id, name: to), receipt: "renamed \(from.name) to \(to).")]
+        case .remove(let name):
+            guard let category = named(name) else { return missing(name) }
+            let count = category.buffers.count
+            let back = switch count {
+            case 0: ""
+            case 1: " Its buffer is back under its network."
+            default: " Its \(count) buffers are back under their networks."
+            }
+            return [.category(.delete(id: category.id), receipt: "removed category \(category.name).\(back)")]
+        case .order(let name, let position):
+            guard let category = named(name) else { return missing(name) }
+            var ids = categories.map(\.id).filter { $0 != category.id }
+            let at = min(position, ids.count + 1)
+            ids.insert(category.id, at: at - 1)
+            return [.category(.reorder(ids: ids), receipt: "moved \(category.name) to position \(at).")]
+        case .move(let words):
+            let split = CategoryArgs.splitMove(words) { named($0) != nil }
+            guard let category = named(split.category) else {
+                return fail("no category named \"\(split.category)\". /category add \(split.category)")
+            }
+            switch buffer(split.buffer) {
+            case .failure(let refusal):
+                return fail(refusal.message)
+            case .success(let key):
+                if holder(of: key)?.id == category.id {
+                    return fail("\(key.target) is already in \(category.name).")
+                }
+                return [.category(
+                    .place(key, categoryId: category.id), receipt: "moved \(key.target) to \(category.name)."
+                )]
+            }
+        case .unmove(let name):
+            switch buffer(name) {
+            case .failure(let refusal):
+                return fail(refusal.message)
+            case .success(let key):
+                guard let from = holder(of: key) else { return fail("\(key.target) is not in a category.") }
+                return [.category(
+                    .place(key, categoryId: nil), receipt: "took \(key.target) out of \(from.name)."
+                )]
+            }
+        }
+    }
+
+    /// Why `/category` has no buffer to act on.
+    private struct CategoryRefusal: Error {
+        let message: String
+        init(_ message: String) { self.message = message }
+    }
+
+    /// The `/category` listing as one block, like `/relay`'s.
+    private static func categoryListing(_ categories: [BufferCategory]) -> String {
+        guard !categories.isEmpty else { return "no categories yet. /category add <name>" }
+        let lines = categories.map { category in
+            let rows = category.buffers.map(\.target).joined(separator: ", ")
+            return "  \(category.name)\(category.collapsed ? " (folded)" : "")\(rows.isEmpty ? "" : "  — \(rows)")"
+        }
+        return (["categories (\(categories.count)):"] + lines).joined(separator: "\n")
     }
 
     /// The `/relay` listing as one block, like `/ignore`'s — one message row rather than N.

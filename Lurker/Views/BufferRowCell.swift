@@ -38,6 +38,8 @@ enum RosterMetrics {
     /// The open row's accent edge.
     static let edge: CGFloat = 2
     static let pinBreak: CGFloat = 10
+    /// How far a header's fold target reaches past its chevron, toward the title.
+    static let foldReach: CGFloat = 24
     /// A network header's status dot.
     static let dot: CGFloat = 7
     /// `inset` to a dotted header's content: the dot centred on the spine, so the tree reads as
@@ -333,10 +335,18 @@ final class RosterHeaderCell: UICollectionViewListCell {
     private let titleLabel = UILabel()
     private let stateLabel = UILabel()
     private let countLabel = UILabel()
+    /// Down while the group is open, right while it is folded: the web's fold control.
+    private let chevron = UIImageView()
+    /// The chevron's touch target. The glyph is a few points wide, and a header that opens its
+    /// server log can't lend the fold its own tap.
+    private let foldButton = UIButton(type: .custom)
     private var rowTop: NSLayoutConstraint!
     private var stackLead: NSLayoutConstraint!
     private var isOpen = false
     private var opensLog = false
+    private var folded: Bool?
+    /// Fold or open this header's group. Set by the list for each configure.
+    var onFold: (() -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -369,12 +379,22 @@ final class RosterHeaderCell: UICollectionViewListCell {
         let spacer = UIView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        let stack = UIStackView(arrangedSubviews: [dot, titleLabel, spacer, stateLabel, countLabel])
+        chevron.tintColor = Palette.fgMuted
+        chevron.contentMode = .center
+        chevron.setContentHuggingPriority(.required, for: .horizontal)
+        chevron.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let stack = UIStackView(arrangedSubviews: [dot, titleLabel, spacer, stateLabel, countLabel, chevron])
         stack.axis = .horizontal
         stack.spacing = 10
         stack.alignment = .center
         stack.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(stack)
+        // Over the stack, so it takes the touch the chevron is drawn under. VoiceOver reaches
+        // the fold through the cell's own action instead: the cell is one element.
+        foldButton.translatesAutoresizingMaskIntoConstraints = false
+        foldButton.isAccessibilityElement = false
+        foldButton.addAction(UIAction { [weak self] _ in self?.onFold?() }, for: .touchUpInside)
+        row.addSubview(foldButton)
 
         let safe = contentView.safeAreaLayoutGuide
         rowTop = row.topAnchor.constraint(equalTo: contentView.topAnchor)
@@ -407,6 +427,10 @@ final class RosterHeaderCell: UICollectionViewListCell {
             stack.centerYAnchor.constraint(equalTo: row.centerYAnchor),
             stack.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor, constant: 6),
             stack.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor, constant: -6),
+            foldButton.topAnchor.constraint(equalTo: row.topAnchor),
+            foldButton.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            foldButton.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            foldButton.leadingAnchor.constraint(equalTo: chevron.leadingAnchor, constant: -RosterMetrics.foldReach),
             // See the row's matching constraint.
             BufferRowCell.preferred(row.heightAnchor.constraint(equalToConstant: RosterMetrics.header)),
         ])
@@ -416,9 +440,12 @@ final class RosterHeaderCell: UICollectionViewListCell {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not using storyboards") }
 
-    /// `light` is the network's state as a dot, nil for FRIENDS and FAVORITES; `state` the same
+    /// `light` is the network's state as a dot, nil for every other group; `state` the same
     /// in words, set only when it isn't connected. `unread` is the server log's, and only a
     /// header that `opensLog` has one.
+    ///
+    /// `folded` is whether the group is folded to this header, or nil for one that can't fold,
+    /// which draws no chevron. A header that doesn't open a log folds on a tap anywhere.
     func configure(
         title: String,
         font: UIFont,
@@ -428,10 +455,18 @@ final class RosterHeaderCell: UICollectionViewListCell {
         highlights: Int,
         ruleAbove: Bool,
         opensLog: Bool,
-        isOpen: Bool
+        isOpen: Bool,
+        folded: Bool?
     ) {
         self.isOpen = isOpen
         self.opensLog = opensLog
+        self.folded = folded
+        chevron.isHidden = folded == nil
+        foldButton.isHidden = folded == nil
+        chevron.image = UIImage(
+            systemName: folded == true ? "chevron.right" : "chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(font: font, scale: .small)
+        )
         rule.isHidden = !ruleAbove
         rowTop.constant = ruleAbove ? 1 + RosterMetrics.groupGap : 0
         edge.isHidden = !isOpen
@@ -462,16 +497,30 @@ final class RosterHeaderCell: UICollectionViewListCell {
         var summary = title
         if let state { summary += ", \(state)" } else { summary += unreadSummary(unread: unread, highlights: highlights) }
         accessibilityLabel = summary
-        accessibilityTraits = opensLog ? [.header, .button] : .header
+        accessibilityTraits = opensLog || folded != nil ? [.header, .button] : .header
         accessibilityHint = opensLog ? "Opens the server log" : nil
+        accessibilityValue = folded.map { $0 ? "Collapsed" : "Expanded" }
+        // A tap on a network's header opens its log, so its fold needs an action of its own.
+        accessibilityCustomActions = folded.map { folded in
+            [UIAccessibilityCustomAction(name: folded ? "Expand" : "Collapse") { [weak self] _ in
+                guard let onFold = self?.onFold else { return false }
+                onFold()
+                return true
+            }]
+        }
         setNeedsUpdateConfiguration()
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        onFold = nil
     }
 
     override func updateConfiguration(using state: UICellConfigurationState) {
         var background = UIBackgroundConfiguration.clear()
         background.backgroundColor = .rosterGround
         backgroundConfiguration = background
-        let pressed = opensLog && (state.isHighlighted || state.isSelected)
+        let pressed = (opensLog || folded != nil) && (state.isHighlighted || state.isSelected)
         band.backgroundColor = isOpen || pressed ? .rosterRaised : .clear
     }
 }

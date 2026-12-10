@@ -13,14 +13,15 @@ import UIKit
 /// way in and out. It used to be a sheet over the chat screen, which meant a bespoke button
 /// to summon it, an edge swipe wired by hand, and a chat screen that could never be left.
 ///
-/// Drawn as the web sidebar's tree, not as iOS grouped lists: Friends, Favorites, then each
-/// network, every group an uppercase header over `├─`/`└─` rows in the log's monospaced face,
+/// Drawn as the web sidebar's tree, not as iOS grouped lists: Friends, Favorites, the custom
+/// categories, then each network, every group an uppercase header over `├─`/`└─` rows in the log's monospaced face,
 /// on the log's own ground. It used to be two-up chip grids over inset-grouped cards, which
 /// spent most of a phone's height on padding and rounded corners, and a Recent grid that
 /// reshuffled every time you backed out of a buffer and printed rows that were already further
 /// down. The cells are in `BufferRowCell.swift`.
 ///
 /// A network's header is its server log (the web's shape), so a network has no "Server" row.
+/// Every header carries a chevron that folds its group down to the rows with something new.
 ///
 /// "Denser" is spacing, not type size — one font size for rows and headers alike. The hierarchy
 /// is case, colour and the tree.
@@ -41,16 +42,30 @@ import UIKit
 nonisolated private enum SectionID: Hashable {
     case friends
     case favorites
+    /// A custom category (lurker#1531), by its server id.
+    case category(Int)
     /// A network's group: its header (the server log), its pinned buffers, then the rest.
     case network(Int)
     /// Buffers whose network isn't in the roster yet (snapshot race).
     case unrostered(Int)
 
     /// Whether these rows can be dragged into a new order (#53). Friends and Favorites,
-    /// the two views of the server's one global favorites order (lurker#721) — not the
-    /// networks, which are the same sorted list this screen has always shown; a drag there
-    /// would be undone by the next rebuild.
-    var reorderable: Bool { self == .friends || self == .favorites }
+    /// the two views of the server's one global favorites order (lurker#721), and a category,
+    /// whose order is its own — not the networks, which are the same sorted list this screen
+    /// has always shown; a drag there would be undone by the next rebuild.
+    var reorderable: Bool {
+        switch self {
+        case .friends, .favorites, .category: true
+        case .network, .unrostered: false
+        }
+    }
+}
+
+/// What a header's chevron folds: each has its own verb on the wire.
+nonisolated private enum FoldTarget: Equatable {
+    case section(SidebarSection)
+    case category(Int)
+    case network(Int)
 }
 
 /// One item's identity. Section-qualified because a diffable data source requires item
@@ -150,8 +165,17 @@ final class BufferListViewController: UICollectionViewController {
         /// The network's state in words, only when the network itself isn't connected.
         var state: String?
         var log: Row?
+        /// What the chevron folds, or nil for a group that can't fold and draws none.
+        var fold: FoldTarget?
+        /// Folded to this header. The group then lists only what `SidebarFold` keeps.
+        var folded = false
         /// Every header but the first draws the rule between it and the group above.
         var ruleAbove = false
+
+        /// The category this heads, for its menu.
+        var categoryId: Int? {
+            if case .category(let id)? = fold { id } else { nil }
+        }
     }
 
     /// Everything an item can be. The list is one flat sequence of these per group.
@@ -200,6 +224,10 @@ final class BufferListViewController: UICollectionViewController {
         }
 
         var hasPinBreak: Bool { pinnedCount > 0 && pinnedCount < rows.count }
+
+        /// Whether a row here can be dragged. Not while folded: the rows shown then are the
+        /// ones with something new, not the order.
+        var reorderable: Bool { id.reorderable && !header.folded }
 
         var headerItem: ItemID {
             ItemID(section: id, key: header.log?.buffer.key.id ?? ItemID.headerKey)
@@ -268,6 +296,16 @@ final class BufferListViewController: UICollectionViewController {
     /// The store's favorites when the live drag lifted. A drop is refused if they've moved
     /// since — see `performDropWith`.
     private var favoritesAtDragStart: [FavoriteEntry]?
+    /// The same three for a row dropped inside a category: the order awaiting its echo, the
+    /// categories it permutes, and the burst it was made in. See `orderedCategories(_:)`.
+    private struct CategoryDrop {
+        let categoryId: Int
+        let bufferIds: [Int]
+        let categories: [BufferCategory]
+        let burst: Int
+    }
+    private var categoryDrop: CategoryDrop?
+    private var categoriesAtDragStart: [BufferCategory]?
 
     init(viewModel: ChatViewModel) {
         self.viewModel = viewModel
@@ -424,6 +462,12 @@ final class BufferListViewController: UICollectionViewController {
                     // name never dims.
                     && $0.favorites == $1.favorites
                     && $0.peerPresence == $1.peerPresence
+                    // Categories and the folds, for the same reason: their frames move nothing
+                    // else this screen reads.
+                    && $0.categories == $1.categories
+                    && $0.categoriesKnown == $1.categoriesKnown
+                    && $0.foldedSections == $1.foldedSections
+                    && $0.foldedNetworks == $1.foldedNetworks
                     // Muting is an ignore rule (lurker #359), so a mute set on another device
                     // moves nothing else on this screen — without this, a badge stays loud
                     // until some unrelated change happens to let a rebuild through.
@@ -553,6 +597,7 @@ final class BufferListViewController: UICollectionViewController {
             optimisticFavoriteOrder = nil
             favoritesAtDrop = nil
         }
+        if let drop = categoryDrop, state.burstGeneration != drop.burst { categoryDrop = nil }
         // The title is in the bar, not the list, so it tracks connection regardless of
         // whether the roster below is worth rebuilding. `apply` no-ops when nothing it shows
         // has moved.
@@ -772,8 +817,10 @@ final class BufferListViewController: UICollectionViewController {
             highlights: header.log?.buffer.highlights ?? 0,
             ruleAbove: header.ruleAbove,
             opensLog: header.log != nil,
-            isOpen: header.log.map { self.isOpen($0.buffer) } ?? false
+            isOpen: header.log.map { self.isOpen($0.buffer) } ?? false,
+            folded: header.fold == nil ? nil : header.folded
         )
+        cell.onFold = { [weak self] in self?.toggleFold(header) }
     }
 
     private lazy var pinBreakRegistration = UICollectionView.CellRegistration<PinBreakCell, Void> { _, _, _ in }
@@ -918,6 +965,7 @@ final class BufferListViewController: UICollectionViewController {
         let moved = Set([openBufferKey?.id, key?.id].compactMap { $0 })
         openBufferKey = key
         guard isViewLoaded else { return }
+        relistFoldedGroups()
         var snapshot = dataSource.snapshot()
         let affected = snapshot.itemIdentifiers.filter { moved.contains($0.key) }
         guard !affected.isEmpty else { return }
@@ -929,11 +977,49 @@ final class BufferListViewController: UICollectionViewController {
     /// but whether they should show a mark at all just flipped.
     private func markingChanged() {
         guard isViewLoaded, let key = openBufferKey else { return }
+        relistFoldedGroups()
         var snapshot = dataSource.snapshot()
         let affected = snapshot.itemIdentifiers.filter { $0.key == key.id }
         guard !affected.isEmpty else { return }
         snapshot.reconfigureItems(affected)
         dataSource.apply(snapshot, animatingDifferences: false)
+    }
+
+    /// A folded group lists the open buffer, so which rows it has moves with the mark.
+    /// Rebuilt only when something is folded: otherwise the mark changes no row's presence.
+    private func relistFoldedGroups() {
+        guard isOnScreen, sections.contains(where: \.header.folded) else { return }
+        rebuild()
+    }
+
+    // MARK: - Folding (lurker#1432, lurker#1531)
+
+    /// Fold a group to its header, or open it. The store takes the change at once and the
+    /// server's echo settles it, on this device and the others.
+    ///
+    /// Offline it says so and stays put, as the web does: a fold that went nowhere would be
+    /// undone by the next snapshot.
+    private func toggleFold(_ header: Header) {
+        guard let fold = header.fold else { return }
+        let collapsed = !header.folded
+        let sent = switch fold {
+        case .section(let section): viewModel.setSectionCollapsed(section, collapsed: collapsed)
+        case .category(let id): viewModel.setCategoryCollapsed(id: id, collapsed: collapsed)
+        case .network(let id): viewModel.setNetworkCollapsed(networkId: id, collapsed: collapsed)
+        }
+        if !sent { ToastView.showNotConnected(over: navigationController?.view ?? view) }
+    }
+
+    /// A group's section. Folded, it keeps only the rows `SidebarFold` lists: the open buffer
+    /// and any with something new, in one run with no pinned break.
+    private func section(id: SectionID, header: Header, pinned: [Row] = [], rows: [Row]) -> Section {
+        guard header.folded else { return Section(id: id, header: header, pinned: pinned, rows: rows) }
+        let listed = (pinned + rows).filter { row in
+            SidebarFold.listedWhenFolded(
+                highlights: row.buffer.highlights, unread: row.displayUnread > 0, active: isOpen(row.buffer)
+            )
+        }
+        return Section(id: id, header: header, rows: listed)
     }
 
     // MARK: - Bar items
@@ -1311,8 +1397,12 @@ final class BufferListViewController: UICollectionViewController {
         // matching the web, where `isFavoriteBuf` filters favorites out of both the pinned
         // and unpinned halves of every network group.
         let favoriteKeys = Set(orderedFavorites.map(\.key.id))
+        // A category is the same relocation (lurker#1531): its rows leave their networks too.
+        let categories = orderedCategories(state)
+        var categoryRows = categories.map { categoryRows($0.buffers, state) }
+        let placedKeys = favoriteKeys.union(categoryRows.joined().map(\.buffer.key.id))
 
-        let byNetwork = BufferOrder.byNetwork(state.buffers.values, excluding: favoriteKeys)
+        let byNetwork = BufferOrder.byNetwork(state.buffers.values, excluding: placedKeys)
         // Before the favorites exclusion, because a network whose every open buffer is
         // favorited still exists and still has a log — see `withServerLog`.
         let networksInUse = Set(state.buffers.values.compactMap(\.networkId))
@@ -1325,8 +1415,10 @@ final class BufferListViewController: UICollectionViewController {
         // they're measured against every network the user has, not the ones on screen, which
         // is also what the web computes for the same rows (see `NetworkAbbreviation`).
         let abbreviations = NetworkAbbreviation.shortestUniquePrefixes(state.networks.mapValues(\.displayName))
-        Self.addNetworkHints(abbreviations, &friends)
-        Self.addNetworkHints(abbreviations, &favorites)
+        let colliding = Self.collidingNames(abbreviations, friends + favorites + categoryRows.joined())
+        Self.addNetworkHints(abbreviations, colliding, &friends)
+        Self.addNetworkHints(abbreviations, colliding, &favorites)
+        for index in categoryRows.indices { Self.addNetworkHints(abbreviations, colliding, &categoryRows[index]) }
         // Friends first, then Favorites — the web sidebar's order (FRIENDS above FAVORITES),
         // and the two are one list on the server, so the halves reading top-to-bottom
         // differently was a needless thing to have to re-learn per client. People also earn
@@ -1334,11 +1426,30 @@ final class BufferListViewController: UICollectionViewController {
         //
         // Both are reorderable since lurker#721 — the order is the server's global favorites
         // order, shared with the web client.
+        //
+        // Each folds as a category does, on a server that has said so (`categoriesKnown`): one
+        // that predates the fold would never hear of it.
+        func builtIn(_ section: SidebarSection, _ title: String) -> Header {
+            Header(
+                title: title,
+                fold: state.categoriesKnown ? .section(section) : nil,
+                folded: state.categoriesKnown && state.foldedSections.contains(section)
+            )
+        }
         if !friends.isEmpty {
-            sections.append(Section(id: .friends, header: Header(title: "Friends"), rows: friends))
+            sections.append(section(id: .friends, header: builtIn(.friends, "Friends"), rows: friends))
         }
         if !favorites.isEmpty {
-            sections.append(Section(id: .favorites, header: Header(title: "Favorites"), rows: favorites))
+            sections.append(section(id: .favorites, header: builtIn(.favorites, "Favorites"), rows: favorites))
+        }
+        // The categories, in the user's order, under Favorites and above the networks. An empty
+        // one keeps its header: it is where you'd rename or delete it.
+        for (category, rows) in zip(categories, categoryRows) {
+            sections.append(section(
+                id: .category(category.id),
+                header: Header(title: category.name, fold: .category(category.id), folded: category.collapsed),
+                rows: rows
+            ))
         }
 
         // The user's own order, not ours: they arranged their networks on the web, and a
@@ -1435,6 +1546,42 @@ final class BufferListViewController: UICollectionViewController {
         }
     }
 
+    /// A category's rows, in its order. An entry whose buffer hasn't arrived is left out, as
+    /// the web leaves it: unlike a friend, there is nothing to open until it does.
+    private func categoryRows(_ entries: [CategoryEntry], _ state: ChatState) -> [Row] {
+        entries.compactMap { entry -> Row? in
+            guard let buffer = state.buffers[entry.key.id], buffer.kind != .system, buffer.kind != .server
+            else { return nil }
+            // Channels and DMs together, so each row carries what its kind would anywhere else.
+            return Row(
+                buffer: buffer,
+                networkName: state.networks[entry.networkId]?.displayName,
+                presence: Self.peerPresence(buffer, state),
+                muted: Self.isMuted(buffer, state),
+                parted: state.isParted(buffer.key),
+                hasDraft: state.hasDraft(buffer.key),
+                label: Self.peerLabel(buffer, state)
+            )
+        }
+    }
+
+    /// `state.categories` with a just-dropped row order applied until its echo, for the reason
+    /// `orderedFavorites(_:)` gives. Any change to the categories is authoritative and drops it.
+    private func orderedCategories(_ state: ChatState) -> [BufferCategory] {
+        guard let drop = categoryDrop else { return state.categories }
+        guard state.categories == drop.categories else {
+            categoryDrop = nil
+            return state.categories
+        }
+        return state.categories.map { category in
+            guard category.id == drop.categoryId else { return category }
+            let byId = Dictionary(category.buffers.map { ($0.bufferId, $0) }, uniquingKeysWith: { a, _ in a })
+            var category = category
+            category.buffers = drop.bufferIds.compactMap { byId[$0] }
+            return category
+        }
+    }
+
     /// `state.favorites` with the just-dropped-but-not-yet-echoed order applied. A drop
     /// permutes the local sections AND sends the reorder, but any frame that folded
     /// mid-drag releases a deferred rebuild the instant the drag ends — rebuilding from
@@ -1479,37 +1626,36 @@ final class BufferListViewController: UICollectionViewController {
         return state.rowPresence(networkId: networkId, nick: buffer.target)
     }
 
-    /// Tag the rows whose names collide **within this one group** with a short `li` network
-    /// hint.
-    ///
-    /// Per group, not pooled across Friends and Favorites: a group is the set you actually scan
-    /// as a set. Two identical names under one header are the confusion worth spending a label
-    /// on; the same name under two different headers already reads as two different things.
-    /// And only on a collision, because both groups are curated — you put each row there, so
-    /// you know which network it's on until two of them read alike.
-    ///
-    /// Gated on the ACCOUNT having more than one network, which only changes when you add or
-    /// remove one, so a label can't come and go under rows you never touched. The gate is a
-    /// no-op for the collision itself — two rows sharing a name in one group are necessarily on
-    /// different networks, a buffer key being network + target.
-    ///
-    /// `abbreviations` is computed once by the caller: it depends only on the account's
-    /// networks, and a rebuild runs on every state change. It carries exactly one entry per
-    /// network (see `NetworkAbbreviation`), which is what makes its count the gate above.
-    private static func addNetworkHints(_ abbreviations: [Int: String], _ rows: inout [Row]) {
-        guard abbreviations.count > 1 else { return }
+    /// What a row prints, folded for comparing: a DM's display name where it has one
+    /// (lurker#1203), since two friends on two networks with one display name collide on screen
+    /// whatever their nicks are.
+    private static func printedName(_ row: Row) -> String { (row.label ?? row.buffer.target).lowercased() }
 
-        // Counted on what the row PRINTS — a DM's display name where it has one (lurker#1203) —
-        // since two friends on two networks with one display name collide on screen whatever
-        // their nicks are.
-        func printed(_ row: Row) -> String { (row.label ?? row.buffer.target).lowercased() }
+    /// The names more than one of these rows prints.
+    ///
+    /// Counted across Friends, Favorites and every category together, as the web counts them:
+    /// they are one stretch of rows from any network, and a name is ambiguous anywhere in it.
+    ///
+    /// Empty unless the ACCOUNT has more than one network, which only changes when you add or
+    /// remove one, so a label can't come and go under rows you never touched. `abbreviations`
+    /// carries exactly one entry per network (see `NetworkAbbreviation`), which is what makes
+    /// its count that gate.
+    private static func collidingNames(_ abbreviations: [Int: String], _ rows: [Row]) -> Set<String> {
+        guard abbreviations.count > 1 else { return [] }
         var counts: [String: Int] = [:]
-        for row in rows { counts[printed(row), default: 0] += 1 }
-        let hinted = Set(counts.filter { $0.value > 1 }.keys)
-        guard !hinted.isEmpty else { return }
+        for row in rows { counts[printedName(row), default: 0] += 1 }
+        return Set(counts.filter { $0.value > 1 }.keys)
+    }
 
+    /// Tag the rows whose name is one of `colliding` with a short `li` network hint. Only on a
+    /// collision: these groups are curated — you put each row there, so you know which network
+    /// it's on until two of them read alike.
+    private static func addNetworkHints(
+        _ abbreviations: [Int: String], _ colliding: Set<String>, _ rows: inout [Row]
+    ) {
+        guard !colliding.isEmpty else { return }
         for index in rows.indices {
-            guard hinted.contains(printed(rows[index])),
+            guard colliding.contains(printedName(rows[index])),
                   let networkId = rows[index].buffer.networkId,
                   let abbreviation = abbreviations[networkId]
             else { continue }
@@ -1553,7 +1699,9 @@ final class BufferListViewController: UICollectionViewController {
             // NOT the literal "network" an unrostered group once said — that was #136's
             // placeholder surviving where its fix didn't reach, and it reads as a real name.
             title: network?.displayName ?? Network.unnamedDisplayName,
-            log: log.map { rosterRow($0, state) }
+            log: log.map { rosterRow($0, state) },
+            fold: .network(networkId),
+            folded: state.foldedNetworks.contains(networkId)
         )
         if let network {
             // Layered outside-in like every other status light: while this app's own socket is
@@ -1570,7 +1718,7 @@ final class BufferListViewController: UICollectionViewController {
             ) == .good
             if appUp, network.state != .connected { header.state = network.state.label.lowercased() }
         }
-        return Section(
+        return section(
             id: id,
             header: header,
             pinned: split.pinned.map { rosterRow($0, state) },
@@ -1580,20 +1728,24 @@ final class BufferListViewController: UICollectionViewController {
 
     // MARK: - Collection view delegate
 
-    /// Buffer rows, and a network header, which opens its server log. Not the Friends and
-    /// Favorites headers or the pinned break, which lead nowhere — a press that lights up and
-    /// does nothing reads as broken.
+    /// Buffer rows; a network header, which opens its server log; and any other header that
+    /// folds, which a tap folds. Not the pinned break, which leads nowhere — a press that
+    /// lights up and does nothing reads as broken.
     override func collectionView(_ collectionView: UICollectionView, shouldHighlightItemAt indexPath: IndexPath) -> Bool {
-        target(at: indexPath) != nil
+        target(at: indexPath) != nil || foldingHeader(at: indexPath) != nil
     }
 
     override func collectionView(_ collectionView: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
-        target(at: indexPath) != nil
+        target(at: indexPath) != nil || foldingHeader(at: indexPath) != nil
     }
 
     override func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
-        guard let row = target(at: indexPath) else { return }
+        guard let row = target(at: indexPath) else {
+            // A header with no log to open: Friends, Favorites, a category. Its tap is its fold.
+            if let header = foldingHeader(at: indexPath) { toggleFold(header) }
+            return
+        }
         // A friend's primary DM often isn't a materialized buffer — a DM that's closed
         // server-side has no row in `state.buffers`, and the chat screen's hydrate only fires
         // for a buffer that already has one. Send open-buffer explicitly here (as /query does)
@@ -1644,6 +1796,7 @@ final class BufferListViewController: UICollectionViewController {
         contextMenuConfigurationForItemAt indexPath: IndexPath,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
+        if let header = header(at: indexPath) { return categoryMenu(header) }
         guard let buffer = row(at: indexPath)?.buffer, buffer.kind != .system,
               buffer.kind != .server, let networkId = buffer.networkId
         else { return nil }
@@ -1716,6 +1869,7 @@ final class BufferListViewController: UICollectionViewController {
                     }
                 )
             }
+            if let self, let category = categoryMenu(for: buffer) { children.append(category) }
             if let notifyScope {
                 children.append(UIMenu(
                     title: "Notifications",
@@ -1736,6 +1890,78 @@ final class BufferListViewController: UICollectionViewController {
                 ) { _ in self?.close(buffer) },
             ]))
             return UIMenu(children: children)
+        }
+    }
+}
+
+// MARK: - Category menus (lurker#1531)
+
+extension BufferListViewController {
+
+    /// A buffer row's Category submenu: file it in one, make one for it, or take it out. The
+    /// web's, in a submenu for the web's reason: a long list of categories doesn't make a long
+    /// menu of this one.
+    ///
+    /// Nil on a server that has never mentioned categories, where every item would be a tap
+    /// that does nothing. Read as the menu opens, like the rest of it.
+    private func categoryMenu(for buffer: Buffer) -> UIMenu? {
+        guard state.categoriesKnown else { return nil }
+        let current = state.category(of: buffer.key)
+        let place: (Int?) -> Void = { [weak self] categoryId in
+            guard let self, !viewModel.writeCategory(.place(buffer.key, categoryId: categoryId)) else { return }
+            ToastView.showNotConnected(over: navigationController?.view ?? view)
+        }
+        let rows = state.categories.map { category in
+            let here = category.id == current?.id
+            return UIAction(
+                title: category.name,
+                image: UIImage(systemName: "folder"),
+                attributes: here ? .disabled : [],
+                state: here ? .on : .off
+            ) { _ in place(category.id) }
+        }
+        var edits: [UIMenuElement] = [
+            UIAction(title: "New Category…", image: UIImage(systemName: "folder.badge.plus")) { [weak self] _ in
+                guard let self else { return }
+                CategoryNamePrompt.present(.create(placing: buffer), viewModel: viewModel, from: self)
+            },
+        ]
+        if let current {
+            edits.append(UIAction(
+                title: "Remove from \(current.name)", image: UIImage(systemName: "folder.badge.minus")
+            ) { _ in place(nil) })
+        }
+        return UIMenu(
+            title: "Category",
+            image: UIImage(systemName: "folder"),
+            children: [
+                UIMenu(options: .displayInline, children: rows),
+                UIMenu(options: .displayInline, children: edits),
+            ]
+        )
+    }
+
+    /// A category header's own menu: Rename and Delete. Nil for any other header.
+    private func categoryMenu(_ header: Header) -> UIContextMenuConfiguration? {
+        guard let categoryId = header.categoryId else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            UIMenu(children: [
+                UIAction(title: "Rename Category…", image: UIImage(systemName: "pencil")) { [weak self] _ in
+                    // The category as it is at the tap: it may have been renamed since.
+                    guard let self, let category = state.categories.first(where: { $0.id == categoryId })
+                    else { return }
+                    CategoryNamePrompt.present(.rename(category), viewModel: viewModel, from: self)
+                },
+                // Its buffers go back under their networks; nothing is closed.
+                UIMenu(options: .displayInline, children: [
+                    UIAction(
+                        title: "Delete Category", image: UIImage(systemName: "trash"), attributes: .destructive
+                    ) { [weak self] _ in
+                        guard let self, !viewModel.writeCategory(.delete(id: categoryId)) else { return }
+                        ToastView.showNotConnected(over: navigationController?.view ?? view)
+                    },
+                ]),
+            ])
         }
     }
 }
@@ -1785,6 +2011,7 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         item.localObject = row(at: indexPath)?.buffer.key.id
         dragSourceSection = indexPath.section
         favoritesAtDragStart = state.favorites
+        categoriesAtDragStart = state.categories
         return [item]
     }
 
@@ -1832,15 +2059,16 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
             // as an error where the honest answer is "nothing to drop onto".
             return UICollectionViewDropProposal(operation: .cancel)
         }
-        guard sectionID(at: destinationIndexPath)?.reorderable == true else {
-            // Over a network's group. `.forbidden` is the one that draws the
+        guard reorderableSection(at: destinationIndexPath) != nil else {
+            // Over a network's group, or a folded one. `.forbidden` is the one that draws the
             // no-drop badge; `.cancel` is silent, which left the row looking droppable
             // everywhere right up until it flew home. The rule is only discoverable if the
             // gesture says so while it's being made.
             return UICollectionViewDropProposal(operation: .forbidden)
         }
-        // TWO sections reorder now (Favorites and Friends), but a row belongs to exactly
-        // one — a channel isn't a person. A cross-section hover must say `.forbidden` HERE,
+        // Several sections reorder (Favorites, Friends, each category), but a row belongs to
+        // exactly one — a channel isn't a person, and filing a row in a category is the menu's
+        // job, not a drag's. A cross-section hover must say `.forbidden` HERE,
         // while the gesture is being made: `performDropWith` would refuse it anyway (the
         // key resolves against the destination's rows and misses), but only after the
         // layout opened an insertion gap and the UI said yes. Section identity, stashed
@@ -1871,12 +2099,18 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         // that stale arrangement onto the new order would send a reorder that overwrote the
         // other edit. Not calling `coordinator.drop` flies the row home, and `dragSessionDidEnd`
         // rebuilds from the current order.
-        guard state.favorites == favoritesAtDragStart else { return }
         guard let item = coordinator.items.first,
               let proposed = coordinator.destinationIndexPath,
-              let sectionID = sectionID(at: proposed), sectionID.reorderable,
+              let sectionID = reorderableSection(at: proposed)?.id,
               let sectionIndex = sections.firstIndex(where: { $0.id == sectionID })
         else { return }
+        // Each kind of group against its own list: a favorite's drop doesn't care that a
+        // category was folded on another device meanwhile.
+        if case .category = sectionID {
+            guard state.categories == categoriesAtDragStart else { return }
+        } else {
+            guard state.favorites == favoritesAtDragStart else { return }
+        }
         let rows = sections[sectionIndex].rows
         let visible = rows.map(\.buffer.key.id)
 
@@ -1907,25 +2141,47 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         // back where the store still has them, diffed against the store as "no change": it
         // sent nothing, snapped back, and the first drop's echo then saved the order the user
         // had just undone.
-        let stored = orderedFavorites(state).map(\.key.id)
+        //
+        // A category's rows are the same kind of subset of its own stored order (an entry whose
+        // buffer hasn't arrived has a slot and no row), so its drop is mapped the same way and
+        // sends that category's whole order.
+        let entries: [FavoriteEntry]
+        if case .category(let categoryId) = sectionID {
+            entries = orderedCategories(state).first { $0.id == categoryId }?.buffers ?? []
+        } else {
+            entries = orderedFavorites(state)
+        }
+        let stored = entries.map(\.key.id)
         let reordered = FavoriteOrder.moved(stored, visible: visible, from: from, to: to)
         guard reordered != stored else { return }
-        let idByKey = Dictionary(state.favorites.map { ($0.key.id, $0.bufferId) }, uniquingKeysWith: { a, _ in a })
+        let idByKey = Dictionary(entries.map { ($0.key.id, $0.bufferId) }, uniquingKeysWith: { a, _ in a })
         let reorderedIds = reordered.compactMap { idByKey[$0] }
         // ⚠ Only a drop that went out is kept. The shadow order below lasts until favorites
         // change, and a reorder that went nowhere has no echo coming to change them — the reconnect
         // re-sends the same list — so this device kept an order nobody else had (sweep L29). The
         // row goes home instead, which is the truth.
-        guard viewModel.reorderFavorites(bufferIds: reorderedIds) else {
+        let sent = if case .category(let categoryId) = sectionID {
+            viewModel.writeCategory(.reorderBuffers(categoryId: categoryId, bufferIds: reorderedIds))
+        } else {
+            viewModel.reorderFavorites(bufferIds: reorderedIds)
+        }
+        guard sent else {
             ToastView.showNotConnected(over: navigationController?.view ?? view)
             return
         }
         // Shadow the new order until the echo folds — the deferred rebuild released at
         // drag end would otherwise restore the store's pre-drop order (a visible snap
         // home, and a corrupt base for a quick second drag). See orderedFavorites(_:).
-        favoritesAtDrop = state.favorites
-        burstAtDrop = state.burstGeneration
-        optimisticFavoriteOrder = reorderedIds
+        if case .category(let categoryId) = sectionID {
+            categoryDrop = CategoryDrop(
+                categoryId: categoryId, bufferIds: reorderedIds,
+                categories: state.categories, burst: state.burstGeneration
+            )
+        } else {
+            favoritesAtDrop = state.favorites
+            burstAtDrop = state.burstGeneration
+            optimisticFavoriteOrder = reorderedIds
+        }
 
         // The model moves with the view rather than being rebuilt: the echo would reach the
         // same answer, but a full rebuild mid-drop drops the drag animation on the floor. A
@@ -1960,6 +2216,7 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         // model that no longer exists.
         dragSourceSection = nil
         favoritesAtDragStart = nil
+        categoriesAtDragStart = nil
         guard rebuildDeferredByDrag else { return }
         rebuild()
     }
@@ -1986,6 +2243,20 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
         }
     }
 
+    /// The header at an index path, or nil for a row or the pinned break.
+    private func header(at indexPath: IndexPath) -> Header? {
+        guard let id = dataSource.itemIdentifier(for: indexPath),
+              case let .header(header)? = entriesByID[id]
+        else { return nil }
+        return header
+    }
+
+    /// A header whose tap folds its group: one that folds and has no server log to open.
+    private func foldingHeader(at indexPath: IndexPath) -> Header? {
+        guard let header = header(at: indexPath), header.log == nil, header.fold != nil else { return nil }
+        return header
+    }
+
     /// What kind of section an index path lands in, by identity.
     private func sectionID(at indexPath: IndexPath) -> SectionID? {
         dataSource.sectionIdentifier(for: indexPath.section)
@@ -1993,6 +2264,14 @@ extension BufferListViewController: UICollectionViewDragDelegate, UICollectionVi
 
     /// Whether this index path is a row in a section that can be reordered.
     private func reorderable(_ indexPath: IndexPath) -> Bool {
-        sectionID(at: indexPath)?.reorderable == true && row(at: indexPath) != nil
+        reorderableSection(at: indexPath) != nil && row(at: indexPath) != nil
+    }
+
+    /// The section an index path lands in, when its rows can be dragged right now.
+    private func reorderableSection(at indexPath: IndexPath) -> Section? {
+        guard let id = sectionID(at: indexPath),
+              let section = sections.first(where: { $0.id == id }), section.reorderable
+        else { return nil }
+        return section
     }
 }

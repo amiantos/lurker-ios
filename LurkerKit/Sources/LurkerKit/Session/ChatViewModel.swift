@@ -1203,6 +1203,8 @@ public final class ChatViewModel {
             // Same latch, same reason: `/relay` with no arguments is a claim about which bots are
             // marked, and an empty set mid-burst would answer "none" for a network that has some.
             relayBots: store.state.backlogComplete ? store.state.relayBots : nil,
+            // And again: `/category` finds a name, or finds it taken, in these.
+            categories: store.state.backlogComplete ? store.state.categories : nil,
             // `/quiet` and the mode shortcuts read the network's vocabulary; nil until its burst
             // ends, which the parser reads as unknown rather than as the RFC defaults.
             modeSpec: key.networkId.flatMap { store.state.networks[$0]?.modeSpec },
@@ -1387,6 +1389,8 @@ public final class ChatViewModel {
                     receipt,
                     in: key
                 )
+            case .category(let write, let receipt):
+                report(writeCategory(write), receipt, in: key)
             case .dccChat(let nick, let passive):
                 dcc(in: key) { [weak self] networkId in
                     await self?.openDccChat(networkId: networkId, nick: nick, passive: passive) ?? nil
@@ -2157,6 +2161,55 @@ public final class ChatViewModel {
     @discardableResult
     public func reorderFavorites(bufferIds: [Int]) -> Bool {
         canWrite && client.reorderFavorites(bufferIds: bufferIds)
+    }
+
+    // MARK: - Categories and folding (lurker#1531, lurker#1432)
+
+    /// One change to the user's categories. Nothing changes here until the server's
+    /// `categories-changed` lands. False when it went nowhere, and then nothing is coming.
+    @discardableResult
+    public func writeCategory(_ write: CategoryWrite) -> Bool {
+        guard canWrite else { return false }
+        // The buffer's id rides along when the store has one, as the web sends it.
+        let key: BufferKey? = switch write {
+        case .create(_, let placing): placing
+        case .place(let key, _): key
+        default: nil
+        }
+        return client.writeCategory(write, bufferId: key.flatMap { store.state.buffers[$0.id]?.bufferId })
+    }
+
+    /// Fold a category to its header or open it. Drawn at once, as the web does, so the tap
+    /// doesn't wait on the round trip; the server's echo settles it. False when it went
+    /// nowhere, and then nothing moves.
+    @discardableResult
+    public func setCategoryCollapsed(id: Int, collapsed: Bool) -> Bool {
+        guard canWrite, client.setCategoryCollapsed(id: id, collapsed: collapsed) else { return false }
+        var categories = store.state.categories
+        guard let index = categories.firstIndex(where: { $0.id == id }) else { return true }
+        categories[index].collapsed = collapsed
+        store.apply(.categoriesChanged(categories, sections: .unstated))
+        return true
+    }
+
+    /// The same for Friends or Favorites.
+    @discardableResult
+    public func setSectionCollapsed(_ section: SidebarSection, collapsed: Bool) -> Bool {
+        guard canWrite, client.setSectionCollapsed(section, collapsed: collapsed) else { return false }
+        let folds = SectionFolds(
+            friends: section == .friends ? collapsed : nil,
+            favorites: section == .favorites ? collapsed : nil
+        )
+        store.apply(.categoriesChanged(store.state.categories, sections: folds))
+        return true
+    }
+
+    /// The same for a network.
+    @discardableResult
+    public func setNetworkCollapsed(networkId: Int, collapsed: Bool) -> Bool {
+        guard canWrite, client.setNetworkCollapsed(networkId: networkId, collapsed: collapsed) else { return false }
+        store.apply(.networkCollapsedChanged(networkId: networkId, collapsed: collapsed))
+        return true
     }
 
     public func clearError() { store.clearError() }

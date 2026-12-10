@@ -191,6 +191,18 @@ enum ServerFrame: Equatable, Sendable {
     /// store simply replaces what it held.
     case favoritesChanged([FavoriteEntry])
 
+    /// WS `categories-changed` (2.9.0): every custom category, in sidebar order, each with its
+    /// buffers in order. Sent in the connect burst and whole after each change, so the store
+    /// replaces what it held. No frame at all is an older server, and no categories.
+    ///
+    /// `sections` is the built-in sections' folds from the same frame; a side it didn't state is
+    /// left as it is.
+    case categoriesChanged([BufferCategory], sections: SectionFolds)
+
+    /// WS `network-collapsed-changed`: one network was folded to its header or opened again
+    /// (lurker#1432), on any of the account's devices. View state only.
+    case networkCollapsedChanged(networkId: Int, collapsed: Bool)
+
     /// WS `bookmark-updated`: a message was saved or unsaved, on any of the account's
     /// devices — including this one. The server echoes to every socket rather than
     /// answering the sender alone, so this is the single source of truth for the toggle
@@ -501,6 +513,9 @@ struct NetworkSnapshot: Equatable, Sendable {
     /// superset of what can be shown, since a pin row survives its buffer being parted or
     /// closed.
     var pinned: [String] = []
+    /// Whether the buffer list folds this network down to its header (lurker#1432): the
+    /// connect-time seed for what `network-collapsed-changed` then replaces.
+    var collapsed = false
     /// Peers with a live DCC chat on this network (lurker#270) — listed for a disconnected
     /// network too, because a chat's socket outlives the IRC link.
     var dccChats: [String] = []
